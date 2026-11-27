@@ -108,6 +108,16 @@ static const uint32_t kOffCamHolder1  = 0xE8;
 static const uint32_t kOffCamHolder2  = 0x20;
 static const uint32_t kOffCamChild    = 0x10;
 
+// Точные RVA рабочего чита PASTAWARE. Это другая сборка Standoff 2: её
+// UnityFramework лежит по другим адресам, и старые цепочки Ascent отсюда
+// список игроков не находят. Корень игроков PASTAWARE — [base+0xB6B1808],
+// остальные статики ниже используются камерой.
+static const uint64_t kPWRvaRoot        = 0xB6B1808;
+static const uint64_t kPWRvaRootB       = 0xB6ADA98;
+static const uint64_t kPWRvaRootC       = 0xB6AC988;
+static const uint64_t kPWRvaCamera      = 0xB69A878;
+static const uint64_t kPWRvaWorldProbe  = 0xB6A3738;
+
 // 11 пар «кандидат klass → смещение поля» для поиска корня.
 static const uint64_t kCandidateRva[11] = {
     0xB816578, 0xB8142F8, 0xB818CD8, 0xB811560, 0xB813C90, 0xB8130D8,
@@ -156,6 +166,7 @@ typedef struct {
 
     // диагностика (видна в Misc)
     int      lastFail;      // код неудачи поиска корня (0 — ок)
+    int      pwMode;        // 1 — корень/камера найдены по цепочке PASTAWARE
     int      listVariant;   // 1 или 2 — какая вложенность списка сработала
     uint32_t nEntries;      // сколько записей в списке
     uint32_t nRejected;     // отброшено (не K1 / здоровье вне 1..32)
@@ -531,6 +542,24 @@ static int ESPListCountForRoot(uint64_t root, uint32_t flag, uint32_t *outCount)
     return 1;
 }
 
+// PASTAWARE: корень списка игроков лежит в статике [base+0xB6B1808].
+// Флаг (+0x40 или +0x50) в readonly-памяти чита хранится в его собственном
+// глобале, которого у нас нет, поэтому определяем его по содержимому цепочки.
+static int PWFinderRoot(uint64_t base, uint64_t *outRoot, int *outFlag)
+{
+    uint64_t root = ESPRead64(base + kPWRvaRoot);
+    if (!ESPLikePointer(root)) { return 0; }
+    for (int flag = 0; flag < 2; flag++) {
+        uint32_t count = 0;
+        if (ESPListCountForRoot(root, (uint32_t)flag, &count)) {
+            *outRoot = root;
+            *outFlag = flag;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // Поиск «корня» списка игроков и камеры (порт f_270f0):
 //   v1=[base+0xB80B2A0] → v2=[v1+0xB8] → v3=[v2] → массив1;
 //   elem1 → z1=[elem1+0x10] → z2=[z1+0x18] → массив2;
@@ -544,6 +573,27 @@ static void ESPFindRoots(void)
 {
     ESPResolver *r = &gResolver;
     r->lastFail = 0;
+
+    // 0) PASTAWARE: точный статик корня игроков. Это приоритетный путь —
+    //    старые цепочки Remaster на этой сборке игры список не находят.
+    uint64_t pwRoot = 0;
+    int pwFlag = -1;
+    if (PWFinderRoot(r->base, &pwRoot, &pwFlag)) {
+        if (pwRoot != r->rootA || r->rootFlag != pwFlag || !r->pwMode) {
+            r->rootA = pwRoot;
+            r->rootFlag = pwFlag;
+            r->pwMode = 1;
+            r->camObj = 0;
+            r->matrixReady = 0;
+        }
+        r->lastFail = 0;
+        // Дальнейший скан использует теги другой сборки и может подменить
+        // найденный корень чужим объектом. Камера PASTAWARE резолвится
+        // отдельно в ESPUpdateMatrix.
+        return;
+    } else {
+        r->pwMode = 0;
+    }
 
     // 1) Прямые цепочки Axiom (Remaster 1.0.0). Камеру обновляем всегда,
     //    мир — только если его цепочка игроков выглядит живой. Это основной
@@ -856,9 +906,12 @@ static int ESPBuildPlayerList(uint64_t *outObjects, int capacity)
         if (firstRaw == 0) { firstRaw = raw; }
 
         // Axiom: actor = element (single deref). Fallback: wrapped actor.
+        // В режиме PASTAWARE имена классов другие — фильтр по «jug»/«chh»
+        // молча выкинул бы всех игроков.
         uint64_t obj = raw;
-        BOOL actorClass = (ESPClassNameIs(ESPRead64(obj), "jug") ||
-                           ESPClassNameIs(ESPRead64(obj), "chh"));
+        BOOL actorClass = r->pwMode ? YES :
+            (ESPClassNameIs(ESPRead64(obj), "jug") ||
+             ESPClassNameIs(ESPRead64(obj), "chh"));
         if (!actorClass) {
             uint64_t alt = ESPRead64(raw);
             if (ESPLikePointer(alt) &&
@@ -872,7 +925,7 @@ static int ESPBuildPlayerList(uint64_t *outObjects, int capacity)
         if (firstActor == 0) { firstActor = obj; }
 
         // Свой объект (если статик P1 жив) — не рисуем.
-        if (ESPLikePointer(r->P1) && (obj == r->P1 || raw == r->P1)) {
+        if (!r->pwMode && ESPLikePointer(r->P1) && (obj == r->P1 || raw == r->P1)) {
             rejected++;
             continue;
         }
@@ -1261,6 +1314,18 @@ static int ESPPositionFromEntityList(uint64_t obj, float out[3])
 // Затем — бокс-лист [obj+0x10] и компоненты [obj+0x28].
 static int ESPPositionForPlayer(uint64_t obj, float out[3])
 {
+    // 0) PASTAWARE: trasform игрока лежит по [obj+0x28]; класс игрока
+    //    сверяется со статиком [base+0xB6AE960] (rd64(obj) == klass).
+    if (gResolver.pwMode) {
+        uint64_t klass = ESPRead64(obj);
+        uint64_t expected = ESPRead64(gResolver.base + kPWRvaRootB); // B6ADA98+EC8
+        if (!ESPLikePointer(expected) || klass == expected) {
+            uint64_t transform = ESPRead64(obj + 0x28);
+            if (ESPLikePointer(transform) &&
+                ESPPositionFromTransform(transform, out) && ESPPosValid(out)) { return 1; }
+        }
+    }
+
     // 1) Держатель трансформа [obj+0x70] (f_2840c PastaWare).
     uint64_t holder = ESPRead64(obj + kOffPlayerHolder);
     if (ESPLikePointer(holder)) {
@@ -1422,7 +1487,7 @@ static void AscentESPTickOnce(void)
 
     // 2) Корень и камера. Каждый тик кэшированный корень перепроверяется
     // (f_update: check_27674 + validate_275a4); при провале — полный поиск.
-    if (ESPLikePointer(r->rootA) && !ESPRootStillValid()) {
+    if (!r->pwMode && ESPLikePointer(r->rootA) && !ESPRootStillValid()) {
         r->rootA = 0;
         r->camObj = 0;
         r->matrixReady = 0;
