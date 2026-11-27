@@ -1505,16 +1505,11 @@ static int ESPPositionForPlayer(uint64_t obj, float out[3])
     // 0) PASTAWARE: трансформ игрока лежит по [obj+0x28]. Класс элемента
     //    сверяется со статиками [base+0xB6AE960]/[base+0xB6AE9D8].
     if (gResolver.pwMode) {
-        uint64_t klass = ESPRead64(obj);
-        uint64_t k1 = ESPRead64(gResolver.base + kPWRvaPlayerKlass);
-        uint64_t k2 = ESPRead64(gResolver.base + kPWRvaPlayerKlass2);
-        BOOL knownClass = (ESPLikePointer(k1) && klass == k1) ||
-                          (ESPLikePointer(k2) && klass == k2);
-        if (knownClass) {
-            uint64_t transform = ESPRead64(obj + 0x28);
-            if (ESPLikePointer(transform) &&
-                ESPPositionFromTransform(transform, out) && ESPPosValid(out)) { return 1; }
-        }
+        uint64_t transform = ESPRead64(obj + 0x28);
+        if (ESPLikePointer(transform) &&
+            ESPPositionFromTransform(transform, out) && ESPPosValid(out)) { return 1; }
+        // Если статик-класс прочитать не удалось, всё равно пробуем тот же
+        // офсет: валидация позиции отбросит случайные указатели.
     }
 
     // 1) Держатель трансформа [obj+0x70] (f_2840c PastaWare).
