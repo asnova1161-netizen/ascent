@@ -160,6 +160,8 @@ typedef struct {
 
     uint64_t camHolder;   // объект камеры (из поиска корня)
     uint64_t camObj;      // камера, с которой перечитываем матрицу
+    uint64_t pwCamera;    // найденный финальный игрок PASTAWARE (кэш)
+    uint64_t pwCameraAtUs;
     int      matrixReady;
     float    matrix[16];
     int      matrixSource;  // 1 = кэш cam+0xF0, 2 = proj × view
@@ -355,15 +357,17 @@ static int ESPCombinedMatrix(uint64_t camChild, float out[16], int *source)
 // Обновление матрицы (f_282ac): camChild = u64@(camHolder+0x10) — обязательный
 // хоп; свежий путь — гейт сырых view/proj и комбинированная матрица; иначе
 // кэш прошлой камеры; при провале — сброс готовности.
-// PASTAWARE: точный getlist (0x10002dffc). Отличается от общего
-// ESPReadArrayInfo тем, что счётчик исходного списка — строго 1 или 2.
+// PASTAWARE: точный getlist (0x10002dffc). Проверка из дизассемблера —
+// `w0 >= 1` (cmn w8,#0x2000), а НЕ «только 1 или 2». Внутренний список
+// дополнительно ограничен 0x2000. Верхняя граница здесь добавлена только
+// как защита от мусорного счётчика, реальные списки намного меньше.
 static int PWGetList(uint64_t obj, uint64_t *outElements, uint32_t *outCount)
 {
     *outElements = 0;
     *outCount = 0;
     if (obj < 0x01000000ull) { return 0; }
     uint32_t count = ESPRead32(obj + 0x18);
-    if (count != 1 && count != 2) { return 0; }
+    if (count < 1 || count > 0x2000u) { return 0; }
 
     uint64_t elements = obj + 0x20;
     uint64_t direct = ESPRead64(obj + 0x20);
@@ -401,26 +405,31 @@ static int PWNameIs(uint64_t nameObj, const char *name)
 // PASTAWARE: поиск «камеры» — финального актора из build_players
 // (0x100028a40). Он же сохраняется в гэйтовом глобале 0x1000b900 и несёт
 // view/proj по +0xF0 / +0x70. Старые цепочки Ascent здесь не работают.
+// Код stages нужен только для диагностики: по нему видно, где оборвалась цепочка.
+static uint32_t sPWCameraStage = 0;
 static uint64_t PWResolveCameraObject(void)
 {
     ESPResolver *r = &gResolver;
-    if (!r->pwMode) { return 0; }
+    if (!r->pwMode) { sPWCameraStage = 1; return 0; }
 
     uint64_t expectedClass = ESPRead64(r->base + kPWRvaCamera);
-    if (!ESPLikePointer(expectedClass)) { return 0; }
+    if (!ESPLikePointer(expectedClass)) { sPWCameraStage = 2; return 0; }
 
     // В этой цепочке h1/h2 и e1/e2/entry/item — «малые» 24-битные хендлы;
     // настоящими указателями являются только obj, holder и inner.
     uint64_t h1 = ESPRead64(r->base + kPWRvaWorldProbe);
-    if ((h1 >> 24) != 0) { return 0; }
+    if ((h1 >> 24) != 0) { sPWCameraStage = 3; return 0; }
     uint64_t h2 = ESPRead64(h1 + 0xB8);
-    if ((h2 >> 24) != 0) { return 0; }
+    if ((h2 >> 24) != 0) { sPWCameraStage = 4; return 0; }
     uint64_t root = ESPRead64(h2);
     uint64_t array1 = 0;
     uint32_t count1 = 0;
-    if (!PWGetList(root, &array1, &count1)) { return 0; }
+    if (!PWGetList(root, &array1, &count1)) { sPWCameraStage = 5; return 0; }
 
     uint64_t fallback = 0;
+    BOOL sawInner = NO;
+    BOOL sawHolder = NO;
+    BOOL sawActor = NO;
     for (uint32_t i = 0; i < count1; i++) {
         uint64_t e1 = ESPRead64(array1 + (uint64_t)i * 8);
         if ((e1 >> 24) != 0) { continue; }
@@ -430,6 +439,7 @@ static uint64_t PWResolveCameraObject(void)
         uint64_t array2 = 0;
         uint32_t count2 = 0;
         if (!PWGetList(inner, &array2, &count2)) { continue; }
+        sawInner = YES;
 
         for (uint32_t j = 0; j < count2; j++) {
             uint64_t entry = ESPRead64(array2 + (uint64_t)j * 8);
@@ -439,6 +449,7 @@ static uint64_t PWResolveCameraObject(void)
             uint64_t array3 = 0;
             uint32_t count3 = 0;
             if (!PWGetList(holder, &array3, &count3)) { continue; }
+            sawHolder = YES;
 
             for (uint32_t k = 0; k < count3; k++) {
                 uint64_t item = ESPRead64(array3 + (uint64_t)k * 8);
@@ -446,13 +457,16 @@ static uint64_t PWResolveCameraObject(void)
                 uint64_t nameObj = ESPRead64(item);
                 uint64_t actor = ESPRead64(item + 0x20);
                 if (!ESPLikePointer(actor) || ESPRead64(actor) != expectedClass) { continue; }
-                if (PWNameIs(nameObj, "cpd")) { return actor; }
+                sawActor = YES;
+                if (PWNameIs(nameObj, "cpd")) { sPWCameraStage = 0; return actor; }
                 if (PWNameIs(nameObj, "src")) { continue; }
                 if (fallback == 0) { fallback = actor; }
             }
         }
     }
-    return fallback;
+    if (fallback != 0) { sPWCameraStage = 0; return fallback; }
+    sPWCameraStage = sawActor ? 8 : (sawHolder ? 7 : (sawInner ? 6 : 5));
+    return 0;
 }
 
 // Валидация итоговой VP-матрицы PASTAWARE (0x10002eccc).
@@ -502,11 +516,19 @@ static int PWReadMatrix(uint64_t camera, float out[16], int *source)
 static int ESPUpdateMatrix(void)
 {
     ESPResolver *r = &gResolver;
+    uint64_t now = ESPNowUs();
 
     // PASTAWARE: камера — актор из рабочего списка, матрица читается из его
-    // собственного трансформа. Кэшируем найденный объект на время жизни корня.
+    // собственного трансформа. Полный обход вложенных списков стоит дорого,
+    // поэтому повторяем его раз в секунду (и сразу при провале матрицы), а не
+    // на каждом кадре — это и нагрузка, и лишние обращения к памяти игры.
     if (r->pwMode) {
-        uint64_t camera = PWResolveCameraObject();
+        uint64_t camera = r->pwCamera;
+        if (!ESPLikePointer(camera) || now - r->pwCameraAtUs >= 1000000ull) {
+            camera = PWResolveCameraObject();
+            r->pwCamera = ESPLikePointer(camera) ? camera : 0;
+            r->pwCameraAtUs = now;
+        }
         // 0x100029ecc: г_Player → obj = rd64(g_Player+0x10); именно obj
         // несёт [obj+0xF0] и [obj+0x70].
         uint64_t cameraObject = ESPRead64(camera + 0x10);
@@ -517,7 +539,8 @@ static int ESPUpdateMatrix(void)
                 static int sLoggedPWCamera = 0;
                 if (!sLoggedPWCamera) {
                     sLoggedPWCamera = 1;
-                    AscentHUDLog(@"[esp] PW camera=0x%llx matrixSource=%d", camera, source);
+                    AscentHUDLog(@"[esp] PW camera=0x%llx obj=0x%llx matrixSource=%d",
+                                 camera, cameraObject, source);
                 }
                 r->camHolder = camera;
                 r->camObj = cameraObject;
@@ -526,6 +549,15 @@ static int ESPUpdateMatrix(void)
                 r->matrixReady = 1;
                 return 1;
             }
+        }
+        // Матрица не прочиталась — следующий тик должен заново найти камеру.
+        r->pwCamera = 0;
+        r->pwCameraAtUs = 0;
+        static uint64_t sLastCameraFailLog = 0;
+        if (now - sLastCameraFailLog >= 3000000ull) {
+            sLastCameraFailLog = now;
+            AscentHUDLog(@"[esp] PW камера не найдена: stage=%u base=0x%llx cam=0x%llx",
+                         sPWCameraStage, r->base, camera);
         }
     }
 
@@ -770,6 +802,8 @@ static void ESPFindRoots(void)
             r->rootFlag = pwFlag;
             r->pwMode = 1;
             r->camObj = 0;
+            r->pwCamera = 0;
+            r->pwCameraAtUs = 0;
             r->matrixReady = 0;
         }
         r->lastFail = 0;
@@ -782,6 +816,8 @@ static void ESPFindRoots(void)
         // старый скан перезаписывать уже найденный PW-корень.
         if (!ESPLikePointer(ESPRead64(r->base + kPWRvaRoot))) {
             r->pwMode = 0;
+            r->pwCamera = 0;
+            r->pwCameraAtUs = 0;
         } else {
             return;
         }
