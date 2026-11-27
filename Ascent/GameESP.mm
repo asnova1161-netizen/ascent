@@ -462,9 +462,8 @@ static int PWMatValid(const float m[16])
         if (!isfinite(m[i]) || fabsf(m[i]) > 100000.0f) { return 0; }
     }
     float columnX = fabsf(m[0]) + fabsf(m[4]) + fabsf(m[8]) + fabsf(m[12]);
-    float part = fabsf(m[3]) + fabsf(m[7]);
-    float columnW = part + fabsf(m[11]) + fabsf(m[15]);
-    return (part > 0.05f && fminf(columnX, columnW) > 1e-4f) ? 1 : 0;
+    float columnW = fabsf(m[3]) + fabsf(m[7]) + fabsf(m[11]) + fabsf(m[15]);
+    return (columnW > 0.05f && fminf(columnX, columnW) > 1e-4f) ? 1 : 0;
 }
 
 // Чтение VP (0x10002e914): сначала готовый кэш [camera+0xF0], иначе
@@ -483,13 +482,15 @@ static int PWReadMatrix(uint64_t camera, float out[16], int *source)
     const float *first = raw;
     const float *second = raw + 16;
     float combined[16];
-    for (int c = 0; c < 4; c++) {
-        for (int r = 0; r < 4; r++) {
+    // Дословно как 0x10002e9b0: A[row+j] * B[col*4+j], результат в
+    // result[col*4+row] (column-major для w2s).
+    for (int row = 0; row < 4; row++) {
+        for (int col = 0; col < 4; col++) {
             float sum = 0.0f;
-            for (int k = 0; k < 4; k++) {
-                sum += first[k * 4 + c] * second[k * 4 + r];
+            for (int j = 0; j < 4; j++) {
+                sum += first[row + j] * second[col * 4 + j];
             }
-            combined[c * 4 + r] = sum;
+            combined[col * 4 + row] = sum;
         }
     }
     if (!PWMatValid(combined)) { return 0; }
@@ -506,17 +507,20 @@ static int ESPUpdateMatrix(void)
     // собственного трансформа. Кэшируем найденный объект на время жизни корня.
     if (r->pwMode) {
         uint64_t camera = PWResolveCameraObject();
-        if (ESPLikePointer(camera)) {
+        // 0x100029ecc: г_Player → obj = rd64(g_Player+0x10); именно obj
+        // несёт [obj+0xF0] и [obj+0x70].
+        uint64_t cameraObject = ESPRead64(camera + 0x10);
+        if (ESPLikePointer(camera) && ESPLikePointer(cameraObject)) {
             float out[16];
             int source = 0;
-            if (PWReadMatrix(camera, out, &source)) {
+            if (PWReadMatrix(cameraObject, out, &source)) {
                 static int sLoggedPWCamera = 0;
                 if (!sLoggedPWCamera) {
                     sLoggedPWCamera = 1;
                     AscentHUDLog(@"[esp] PW camera=0x%llx matrixSource=%d", camera, source);
                 }
                 r->camHolder = camera;
-                r->camObj = camera;
+                r->camObj = cameraObject;
                 r->matrixSource = source;
                 memcpy(r->matrix, out, sizeof(out));
                 r->matrixReady = 1;
