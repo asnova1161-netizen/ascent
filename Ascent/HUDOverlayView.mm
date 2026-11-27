@@ -723,12 +723,25 @@ static HUDOverlayView *_hudCurrentOverlay = nil;
         CGFloat centerX = bounds.origin.x + player.screen.x * width;
         CGFloat centerY = bounds.origin.y + player.screen.y * height;
 
-        CGFloat boxH = player.boxHeight * height;
-        if (boxH < 12.0) { boxH = 12.0; }
-        if (boxH > height * 0.8) { boxH = height * 0.8; }
-        CGFloat boxW = boxH * 0.45;
-
-        CGRect box = CGRectMake(centerX - boxW / 2.0, centerY - boxH / 2.0, boxW, boxH);
+        CGRect box;
+        if (player.hasCorners) {
+            // Точный путь PASTAWARE: 8 спроектированных углов и 12 рёбер.
+            CGFloat minX = CGFLOAT_MAX, minY = CGFLOAT_MAX;
+            CGFloat maxX = -CGFLOAT_MAX, maxY = -CGFLOAT_MAX;
+            for (int k = 0; k < 8; k++) {
+                CGFloat px = bounds.origin.x + player.corners[k].x * width;
+                CGFloat py = bounds.origin.y + player.corners[k].y * height;
+                minX = MIN(minX, px); maxX = MAX(maxX, px);
+                minY = MIN(minY, py); maxY = MAX(maxY, py);
+            }
+            box = CGRectMake(minX, minY, maxX - minX, maxY - minY);
+        } else {
+            CGFloat boxH = player.boxHeight * height;
+            if (boxH < 12.0) { boxH = 12.0; }
+            if (boxH > height * 0.8) { boxH = height * 0.8; }
+            CGFloat boxW = boxH * 0.45;
+            box = CGRectMake(centerX - boxW / 2.0, centerY - boxH / 2.0, boxW, boxH);
+        }
 
         // Цвет: враг красный, свой зелёный. Если команды не прочитали —
         // считаем врагом, ESP для врагов и сделан.
@@ -748,7 +761,26 @@ static HUDOverlayView *_hudCurrentOverlay = nil;
             // Тень даёт читаемость на светлой карте: обводка всегда видна.
             CGContextSetShadowWithColor(context, CGSizeMake(0, 0), 2.0,
                                         [UIColor colorWithWhite:0 alpha:0.85].CGColor);
-            CGContextStrokeRect(context, box);
+            if (player.hasCorners) {
+                static const int edges[12][2] = {
+                    {0,1}, {1,2}, {2,3}, {3,0},
+                    {4,5}, {5,6}, {6,7}, {7,4},
+                    {0,4}, {1,5}, {2,6}, {3,7},
+                };
+                for (int e = 0; e < 12; e++) {
+                    CGPoint a = player.corners[edges[e][0]];
+                    CGPoint b = player.corners[edges[e][1]];
+                    CGContextMoveToPoint(context,
+                                         bounds.origin.x + a.x * width,
+                                         bounds.origin.y + a.y * height);
+                    CGContextAddLineToPoint(context,
+                                            bounds.origin.x + b.x * width,
+                                            bounds.origin.y + b.y * height);
+                }
+                CGContextStrokePath(context);
+            } else {
+                CGContextStrokeRect(context, box);
+            }
             CGContextSetShadowWithColor(context, CGSizeZero, 0, [UIColor clearColor].CGColor);
         }
 
@@ -758,11 +790,12 @@ static HUDOverlayView *_hudCurrentOverlay = nil;
             if (ratio > 1.0f) { ratio = 1.0f; }
             if (ratio < 0.0f) { ratio = 0.0f; }
 
+            CGFloat boxHeight = CGRectGetHeight(box);
             CGRect track = CGRectMake(CGRectGetMinX(box) - 5.0, CGRectGetMinY(box),
-                                      3.0, boxH);
+                                      3.0, boxHeight);
             CGRect fill = CGRectMake(CGRectGetMinX(box) - 5.0,
-                                     CGRectGetMaxY(box) - boxH * ratio,
-                                     3.0, boxH * ratio);
+                                     CGRectGetMaxY(box) - boxHeight * ratio,
+                                     3.0, boxHeight * ratio);
 
             CGContextSetFillColorWithColor(context, [UIColor colorWithWhite:0 alpha:0.6].CGColor);
             CGContextFillRect(context, track);
