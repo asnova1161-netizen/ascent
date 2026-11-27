@@ -117,6 +117,10 @@ static const uint64_t kPWRvaRootB       = 0xB6ADA98;
 static const uint64_t kPWRvaRootC       = 0xB6AC988;
 static const uint64_t kPWRvaCamera      = 0xB69A878;
 static const uint64_t kPWRvaWorldProbe  = 0xB6A3738;
+// Статики классов: [B+0xB6AE960] и [B+0xB6AE9D8] — оба встречаются в
+// проверках игрока/флага списка PASTAWARE.
+static const uint64_t kPWRvaPlayerKlass = 0xB6AE960;
+static const uint64_t kPWRvaPlayerKlass2 = 0xB6AE9D8;
 
 // 11 пар «кандидат klass → смещение поля» для поиска корня.
 static const uint64_t kCandidateRva[11] = {
@@ -351,9 +355,169 @@ static int ESPCombinedMatrix(uint64_t camChild, float out[16], int *source)
 // Обновление матрицы (f_282ac): camChild = u64@(camHolder+0x10) — обязательный
 // хоп; свежий путь — гейт сырых view/proj и комбинированная матрица; иначе
 // кэш прошлой камеры; при провале — сброс готовности.
+// PASTAWARE: точный getlist (0x10002dffc). Отличается от общего
+// ESPReadArrayInfo тем, что счётчик исходного списка — строго 1 или 2.
+static int PWGetList(uint64_t obj, uint64_t *outElements, uint32_t *outCount)
+{
+    *outElements = 0;
+    *outCount = 0;
+    if (obj < 0x01000000ull) { return 0; }
+    uint32_t count = ESPRead32(obj + 0x18);
+    if (count != 1 && count != 2) { return 0; }
+
+    uint64_t elements = obj + 0x20;
+    uint64_t direct = ESPRead64(obj + 0x20);
+    if (direct >= 0x01000000ull && (direct & 7) == 0) {
+        elements = direct;
+    } else {
+        uint64_t inner = ESPRead64(obj + 0x10);
+        if (inner >= 0x01000001ull) {
+            uint32_t innerCount = ESPRead32(inner + 0x18);
+            if (innerCount < 0x2001u && (int32_t)innerCount >= (int32_t)count) {
+                elements = inner + 0x20;
+            }
+        }
+    }
+    *outElements = elements;
+    *outCount = count;
+    return 1;
+}
+
+// PASTAWARE: name_eq (0x10002e0bc). Имя лежит по [obj+0x10], читается ровно
+// 24 байта и сравнивается полностью до NUL.
+static int PWNameIs(uint64_t nameObj, const char *name)
+{
+    if (!ESPLikePointer(nameObj)) { return 0; }
+    uint64_t text = ESPRead64(nameObj + 0x10);
+    if (!ESPLikePointer(text)) { return 0; }
+    char buffer[24];
+    memset(buffer, 0, sizeof(buffer));
+    if (!ESPReadBulk(text, buffer, sizeof(buffer))) { return 0; }
+    size_t length = strlen(name);
+    if (length >= sizeof(buffer)) { return 0; }
+    return memcmp(buffer, name, length) == 0 && buffer[length] == 0;
+}
+
+// PASTAWARE: поиск «камеры» — финального актора из build_players
+// (0x100028a40). Он же сохраняется в гэйтовом глобале 0x1000b900 и несёт
+// view/proj по +0xF0 / +0x70. Старые цепочки Ascent здесь не работают.
+static uint64_t PWResolveCameraObject(void)
+{
+    ESPResolver *r = &gResolver;
+    if (!r->pwMode) { return 0; }
+
+    uint64_t expectedClass = ESPRead64(r->base + kPWRvaCamera);
+    if (!ESPLikePointer(expectedClass)) { return 0; }
+
+    uint64_t h1 = ESPRead64(r->base + kPWRvaWorldProbe);
+    if (!ESPLikePointer(h1)) { return 0; }
+    uint64_t h2 = ESPRead64(h1 + 0xB8);
+    if (!ESPLikePointer(h2)) { return 0; }
+    uint64_t root = ESPRead64(h2);
+    uint64_t array1 = 0;
+    uint32_t count1 = 0;
+    if (!PWGetList(root, &array1, &count1)) { return 0; }
+
+    uint64_t fallback = 0;
+    for (uint32_t i = 0; i < count1; i++) {
+        uint64_t e1 = ESPRead64(array1 + (uint64_t)i * 8);
+        uint64_t e2 = ESPRead64(e1 + 0x10);
+        uint64_t inner = ESPRead64(e2 + 0x18);
+        uint64_t array2 = 0;
+        uint32_t count2 = 0;
+        if (!PWGetList(inner, &array2, &count2)) { continue; }
+
+        for (uint32_t j = 0; j < count2; j++) {
+            uint64_t entry = ESPRead64(array2 + (uint64_t)j * 8);
+            if (ESPRead8(entry + 0x20) != 0) { continue; }
+            uint64_t holder = ESPRead64(entry + 0x10);
+            uint64_t array3 = 0;
+            uint32_t count3 = 0;
+            if (!PWGetList(holder, &array3, &count3)) { continue; }
+
+            for (uint32_t k = 0; k < count3; k++) {
+                uint64_t item = ESPRead64(array3 + (uint64_t)k * 8);
+                uint64_t nameObj = ESPRead64(item);
+                uint64_t actor = ESPRead64(item + 0x20);
+                if (!ESPLikePointer(actor) || ESPRead64(actor) != expectedClass) { continue; }
+                if (PWNameIs(nameObj, "cpd")) { return actor; }
+                if (PWNameIs(nameObj, "src")) { continue; }
+                if (fallback == 0) { fallback = actor; }
+            }
+        }
+    }
+    return fallback;
+}
+
+// Валидация итоговой VP-матрицы PASTAWARE (0x10002eccc).
+static int PWMatValid(const float m[16])
+{
+    for (int i = 0; i < 16; i++) {
+        if (!isfinite(m[i]) || fabsf(m[i]) > 100000.0f) { return 0; }
+    }
+    float columnX = fabsf(m[0]) + fabsf(m[4]) + fabsf(m[8]) + fabsf(m[12]);
+    float part = fabsf(m[3]) + fabsf(m[7]);
+    float columnW = part + fabsf(m[11]) + fabsf(m[15]);
+    return (part > 0.05f && fminf(columnX, columnW) > 1e-4f) ? 1 : 0;
+}
+
+// Чтение VP (0x10002e914): сначала готовый кэш [camera+0xF0], иначе
+// transpose(first) × transpose(second) из 0x80 байт по [camera+0x70].
+static int PWReadMatrix(uint64_t camera, float out[16], int *source)
+{
+    float cached[16];
+    if (ESPReadBulk(camera + 0xF0, cached, sizeof(cached)) && PWMatValid(cached)) {
+        memcpy(out, cached, sizeof(cached));
+        if (source != NULL) { *source = 3; }
+        return 1;
+    }
+
+    float raw[32];
+    if (!ESPReadBulk(camera + 0x70, raw, sizeof(raw))) { return 0; }
+    const float *first = raw;
+    const float *second = raw + 16;
+    float combined[16];
+    for (int c = 0; c < 4; c++) {
+        for (int r = 0; r < 4; r++) {
+            float sum = 0.0f;
+            for (int k = 0; k < 4; k++) {
+                sum += first[k * 4 + c] * second[k * 4 + r];
+            }
+            combined[c * 4 + r] = sum;
+        }
+    }
+    if (!PWMatValid(combined)) { return 0; }
+    memcpy(out, combined, sizeof(combined));
+    if (source != NULL) { *source = 4; }
+    return 1;
+}
+
 static int ESPUpdateMatrix(void)
 {
     ESPResolver *r = &gResolver;
+
+    // PASTAWARE: камера — актор из рабочего списка, матрица читается из его
+    // собственного трансформа. Кэшируем найденный объект на время жизни корня.
+    if (r->pwMode) {
+        uint64_t camera = PWResolveCameraObject();
+        if (ESPLikePointer(camera)) {
+            float out[16];
+            int source = 0;
+            if (PWReadMatrix(camera, out, &source)) {
+                static int sLoggedPWCamera = 0;
+                if (!sLoggedPWCamera) {
+                    sLoggedPWCamera = 1;
+                    AscentHUDLog(@"[esp] PW camera=0x%llx matrixSource=%d", camera, source);
+                }
+                r->camHolder = camera;
+                r->camObj = camera;
+                r->matrixSource = source;
+                memcpy(r->matrix, out, sizeof(out));
+                r->matrixReady = 1;
+                return 1;
+            }
+        }
+    }
 
     uint64_t camChild = ESPRead64(r->camHolder + 0x10);
     if (ESPLikePointer(camChild)) {
@@ -549,7 +713,19 @@ static int PWFinderRoot(uint64_t base, uint64_t *outRoot, int *outFlag)
 {
     uint64_t root = ESPRead64(base + kPWRvaRoot);
     if (!ESPLikePointer(root)) { return 0; }
-    for (int flag = 0; flag < 2; flag++) {
+
+    // check_0x1000290b4: флаг +0x40, если первый указатель списка совпадает
+    // с одним из статик-классов, иначе +0x50. Используем это как подсказку,
+    // но всё равно проверяем, что по выбранному флагу строится список.
+    uint64_t first = ESPRead64(root);
+    uint64_t k1 = ESPRead64(base + kPWRvaRootC);
+    uint64_t k2 = ESPRead64(base + kPWRvaPlayerKlass);
+    int preferred = 1;
+    if ((ESPLikePointer(k1) && first == k1) ||
+        (ESPLikePointer(k2) && first == k2)) { preferred = 0; }
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        int flag = attempt == 0 ? preferred : 1 - preferred;
         uint32_t count = 0;
         if (ESPListCountForRoot(root, (uint32_t)flag, &count)) {
             *outRoot = root;
@@ -592,7 +768,13 @@ static void ESPFindRoots(void)
         // отдельно в ESPUpdateMatrix.
         return;
     } else {
-        r->pwMode = 0;
+        // Статик корня может на кадр пропасть (в лобби/загрузке). Не пускаем
+        // старый скан перезаписывать уже найденный PW-корень.
+        if (!ESPLikePointer(ESPRead64(r->base + kPWRvaRoot))) {
+            r->pwMode = 0;
+        } else {
+            return;
+        }
     }
 
     // 1) Прямые цепочки Axiom (Remaster 1.0.0). Камеру обновляем всегда,
@@ -1314,12 +1496,15 @@ static int ESPPositionFromEntityList(uint64_t obj, float out[3])
 // Затем — бокс-лист [obj+0x10] и компоненты [obj+0x28].
 static int ESPPositionForPlayer(uint64_t obj, float out[3])
 {
-    // 0) PASTAWARE: trasform игрока лежит по [obj+0x28]; класс игрока
-    //    сверяется со статиком [base+0xB6AE960] (rd64(obj) == klass).
+    // 0) PASTAWARE: трансформ игрока лежит по [obj+0x28]. Класс элемента
+    //    сверяется со статиками [base+0xB6AE960]/[base+0xB6AE9D8].
     if (gResolver.pwMode) {
         uint64_t klass = ESPRead64(obj);
-        uint64_t expected = ESPRead64(gResolver.base + kPWRvaRootB); // B6ADA98+EC8
-        if (!ESPLikePointer(expected) || klass == expected) {
+        uint64_t k1 = ESPRead64(gResolver.base + kPWRvaPlayerKlass);
+        uint64_t k2 = ESPRead64(gResolver.base + kPWRvaPlayerKlass2);
+        BOOL knownClass = (ESPLikePointer(k1) && klass == k1) ||
+                          (ESPLikePointer(k2) && klass == k2);
+        if (knownClass) {
             uint64_t transform = ESPRead64(obj + 0x28);
             if (ESPLikePointer(transform) &&
                 ESPPositionFromTransform(transform, out) && ESPPosValid(out)) { return 1; }
@@ -1588,9 +1773,13 @@ static void AscentESPTickOnce(void)
     }
 
     char status[256];
+    const char *matrixName = "P×V";
+    if (r->matrixSource == 1) { matrixName = "быстрая"; }
+    else if (r->matrixSource == 3) { matrixName = "PW cache"; }
+    else if (r->matrixSource == 4) { matrixName = "PW VP"; }
     snprintf(status, sizeof(status),
              "ESP: корень ok (флаг %d), матр %s, список v%d, игроков %d (записей %u, отбрано %u, моя команда %u)",
-             r->rootFlag, r->matrixSource == 1 ? "быстрая" : "P×V",
+             r->rootFlag, matrixName,
              r->listVariant, playerCount, r->nEntries, r->nRejected, myTeam);
     AscentESPPublish(players, playerCount, YES, status);
 
