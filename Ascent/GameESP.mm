@@ -409,10 +409,12 @@ static uint64_t PWResolveCameraObject(void)
     uint64_t expectedClass = ESPRead64(r->base + kPWRvaCamera);
     if (!ESPLikePointer(expectedClass)) { return 0; }
 
+    // В этой цепочке h1/h2 и e1/e2/entry/item — «малые» 24-битные хендлы;
+    // настоящими указателями являются только obj, holder и inner.
     uint64_t h1 = ESPRead64(r->base + kPWRvaWorldProbe);
-    if (!ESPLikePointer(h1)) { return 0; }
+    if ((h1 >> 24) != 0) { return 0; }
     uint64_t h2 = ESPRead64(h1 + 0xB8);
-    if (!ESPLikePointer(h2)) { return 0; }
+    if ((h2 >> 24) != 0) { return 0; }
     uint64_t root = ESPRead64(h2);
     uint64_t array1 = 0;
     uint32_t count1 = 0;
@@ -421,7 +423,9 @@ static uint64_t PWResolveCameraObject(void)
     uint64_t fallback = 0;
     for (uint32_t i = 0; i < count1; i++) {
         uint64_t e1 = ESPRead64(array1 + (uint64_t)i * 8);
+        if ((e1 >> 24) != 0) { continue; }
         uint64_t e2 = ESPRead64(e1 + 0x10);
+        if ((e2 >> 24) != 0) { continue; }
         uint64_t inner = ESPRead64(e2 + 0x18);
         uint64_t array2 = 0;
         uint32_t count2 = 0;
@@ -429,6 +433,7 @@ static uint64_t PWResolveCameraObject(void)
 
         for (uint32_t j = 0; j < count2; j++) {
             uint64_t entry = ESPRead64(array2 + (uint64_t)j * 8);
+            if ((entry >> 24) != 0) { continue; }
             if (ESPRead8(entry + 0x20) != 0) { continue; }
             uint64_t holder = ESPRead64(entry + 0x10);
             uint64_t array3 = 0;
@@ -437,6 +442,7 @@ static uint64_t PWResolveCameraObject(void)
 
             for (uint32_t k = 0; k < count3; k++) {
                 uint64_t item = ESPRead64(array3 + (uint64_t)k * 8);
+                if ((item >> 24) != 0) { continue; }
                 uint64_t nameObj = ESPRead64(item);
                 uint64_t actor = ESPRead64(item + 0x20);
                 if (!ESPLikePointer(actor) || ESPRead64(actor) != expectedClass) { continue; }
